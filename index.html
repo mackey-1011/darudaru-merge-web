@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Darudaru Merge</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  body { font-family: "Hiragino Maru Gothic ProN", "Hiragino Sans", sans-serif; background: #fdf6ec; color: #454545; display: flex; flex-direction: column; align-items: center; min-height: 100vh; }
+  #revive { background: #f0a13c; }
+  #revive:disabled { opacity: .6; }
+  header { width: 100%; max-width: 420px; padding: 8px 12px 4px; display: flex; justify-content: space-between; align-items: center; }
+  h1 { font-size: 20px; }
+  .score-box { text-align: right; font-size: 13px; }
+  .score-box b { font-size: 20px; }
+  #wrap { position: relative; width: 100%; max-width: 420px; }
+  canvas { display: block; width: 100%; background: linear-gradient(#eaf6fb, #fdf6ec); border: 2px solid #b8d8e8; border-radius: 8px; touch-action: none; }
+  #overlay { position: absolute; inset: 0; display: none; background: rgba(255,255,255,.88); flex-direction: column; align-items: center; justify-content: center; gap: 12px; border-radius: 8px; text-align: center; padding: 16px; }
+  #overlay h2 { font-size: 26px; }
+  button { background: #6bb8d6; color: #fff; border: none; border-radius: 999px; padding: 12px 28px; font-size: 16px; font-weight: bold; cursor: pointer; }
+  button:active { opacity: .8; }
+  .hint { font-size: 12px; color: #777; padding: 6px 12px; text-align: center; max-width: 420px; }
+  .evo { display: flex; gap: 4px; flex-wrap: wrap; justify-content: center; padding: 4px 8px; max-width: 420px; }
+  .evo span { font-size: 10px; background: #fff; border: 1px solid #ddd; border-radius: 999px; padding: 2px 7px; }
+</style>
+</head>
+<body>
+  <header>
+    <h1>🦭 Darudaru Merge</h1>
+    <div class="score-box">Score <b id="score">0</b><br>Best <span id="best">0</span></div>
+  </header>
+
+  <div id="wrap">
+    <canvas id="game" width="400" height="560"></canvas>
+    <div id="overlay">
+      <h2>Too sleepy to go on... 💤</h2>
+      <p>It overflowed!<br>Final Score: <b id="finalScore">0</b></p>
+      <button id="revive">Revive (once)</button>
+      <button id="retry">Play Again</button>
+    </div>
+  </div>
+
+  <div class="evo" id="evo"></div>
+  <p class="hint">Move with your finger / mouse, release to drop.<br>When two seals of the same kind touch, they merge and grow bigger.<br>When two Darugami meet, both disappear for a +500 bonus!</p>
+
+
+<script>
+"use strict";
+// ===== Tier definitions: drawn as circles + faces only. No images. =====
+const TIERS = [
+  { r: 16, color: "#ffffff", name: "Chibimaru" },
+  { r: 22, color: "#f2f2f2", name: "Maru" },
+  { r: 30, color: "#e8eef2", name: "Pocha" },
+  { r: 40, color: "#dde8ee", name: "Muchimuchi" },
+  { r: 52, color: "#d2e2ea", name: "Dekamaru" },
+  { r: 66, color: "#c6dae6", name: "Daru King" },
+  { r: 82, color: "#b9d2e2", name: "Darugami" }
+];
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const W = canvas.width, H = canvas.height;
+const OVER_LINE = 110;          // Game-over line
+const DROP_Y = 52;
+const SPAWN_TIERS = 3;          // Only the lowest 3 tiers can be dropped
+
+function loadBest(){ try { return +(localStorage.getItem("darudaru_best") || 0); } catch (e) { return 0; } }
+function saveBest(){ try { localStorage.setItem("darudaru_best", best); } catch (e) { /* storage unavailable: ignore */ } }
+let balls = [], score = 0, best = loadBest();
+let dropX = W / 2, current = randTier(), next = randTier();
+let canDrop = true, over = false, overTimer = 0, raf = null;
+
+function randTier(){ return Math.floor(Math.random() * SPAWN_TIERS); }
+function updateScore(){ document.getElementById("score").textContent = score; document.getElementById("best").textContent = best; }
+
+// Evolution chart
+document.getElementById("evo").innerHTML = TIERS.map((t,i)=>`<span>${i+1}. ${t.name}</span>`).join(" → ");
+
+// ===== Revive (free, once per game — no ads in the web version) =====
+let reviveUsed = false;          // Revive already used in this game?
+
+function updateReviveButton(){
+  const btn = document.getElementById("revive");
+  if (!btn) return;
+  btn.style.display = reviveUsed ? "none" : "";
+  btn.textContent = "Revive (once)";
+}
+
+// Free revive: usable once per game
+function reviveFree(){
+  if (reviveUsed) return;
+  reviveUsed = true;
+  doRevive();
+  updateReviveButton();
+}
+
+// Revive: remove about 30% of the balls from the top so play can continue
+function doRevive(){
+  balls.sort((a, b) => a.y - b.y);
+  const removeCount = Math.max(1, Math.ceil(balls.length * 0.3));
+  balls = balls.slice(removeCount);
+  over = false; overTimer = 0; canDrop = true;
+  document.getElementById("overlay").style.display = "none";
+}
+
+function makeBall(x, y, tier){
+  const t = TIERS[tier];
+  return { x, y, vx: 0, vy: 0, r: t.r, tier, born: performance.now(), merged: false };
+}
+
+function drop(){
+  if (!canDrop || over) return;
+  const r = TIERS[current].r;
+  balls.push(makeBall(Math.max(r, Math.min(W - r, dropX)), DROP_Y, current));
+  current = next; next = randTier();
+  canDrop = false;
+  setTimeout(()=>{ canDrop = true; }, 450);
+}
+
+const popups = []; // Floating texts such as bonus popups
+
+// ===== Simple physics: gravity, walls, floor, circle collisions and merging =====
+function step(){
+  const g = 0.45;
+  for (const b of balls){
+    b.vy += g; b.x += b.vx; b.y += b.vy;
+    b.vx *= 0.99;
+    if (b.x < b.r){ b.x = b.r; b.vx = Math.abs(b.vx) * 0.4; }
+    if (b.x > W - b.r){ b.x = W - b.r; b.vx = -Math.abs(b.vx) * 0.4; }
+    if (b.y > H - b.r){ b.y = H - b.r; b.vy = 0; b.vx *= 0.92; }
+    if (b.y < b.r){ b.y = b.r; b.vy = Math.abs(b.vy) * 0.3; }
+  }
+  // Circle vs circle
+  for (let i = 0; i < balls.length; i++){
+    for (let j = i + 1; j < balls.length; j++){
+      const a = balls[i], b = balls[j];
+      if (a.merged || b.merged) continue;
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const dist = Math.hypot(dx, dy) || 0.01;
+      const min = a.r + b.r;
+      if (dist < min){
+        if (a.tier === b.tier &&
+            performance.now() - a.born > 120 && performance.now() - b.born > 120){
+          if (a.tier === TIERS.length - 1){
+            // Two Darugami: both disappear, bonus points
+            a.merged = b.merged = true;
+            score += 500;
+            popups.push({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, text: "Darugami Bonus +500", born: performance.now() });
+            if (score > best){ best = score; saveBest(); }
+            updateScore();
+          } else {
+            // Merge: spawn the next tier at the midpoint
+            a.merged = b.merged = true;
+            const nb = makeBall((a.x + b.x) / 2, (a.y + b.y) / 2, a.tier + 1);
+            nb.vy = -1;
+            balls.push(nb);
+            score += (a.tier + 2) * 10;
+            if (score > best){ best = score; saveBest(); }
+            updateScore();
+          }
+        } else {
+          // Push apart (simple repulsion)
+          const overlap = (min - dist) / 2, ux = dx / dist, uy = dy / dist;
+          a.x -= ux * overlap; a.y -= uy * overlap;
+          b.x += ux * overlap; b.y += uy * overlap;
+          const rvx = b.vx - a.vx, rvy = b.vy - a.vy;
+          const imp = -(rvx * ux + rvy * uy) * 0.2;
+          a.vx -= imp * ux; a.vy -= imp * uy;
+          b.vx += imp * ux; b.vy += imp * uy;
+        }
+      }
+    }
+  }
+  balls = balls.filter(b => !b.merged);
+}
+
+// ===== Game over: a ball resting above the line for a while =====
+function checkOver(dt){
+  const danger = balls.some(b => b.y - b.r < OVER_LINE && Math.abs(b.vy) < 0.6 && performance.now() - b.born > 1500);
+  overTimer = danger ? overTimer + dt : 0;
+  if (overTimer > 1800 && !over){
+    over = true;
+    document.getElementById("finalScore").textContent = score;
+    document.getElementById("overlay").style.display = "flex";
+    updateReviveButton();
+  }
+}
+
+// ===== Drawing: circle + sleepy half-closed-eye face =====
+function drawSeal(b){
+  const t = TIERS[b.tier];
+  ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+  ctx.fillStyle = t.color; ctx.fill();
+  ctx.lineWidth = 2; ctx.strokeStyle = "#9db8c6"; ctx.stroke();
+  // Spots on the back
+  ctx.fillStyle = "rgba(140,160,175,.5)";
+  ctx.beginPath(); ctx.arc(b.x - b.r * 0.35, b.y - b.r * 0.45, b.r * 0.12, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(b.x + b.r * 0.1,  b.y - b.r * 0.6,  b.r * 0.09, 0, Math.PI * 2); ctx.fill();
+  const s = b.r / 40; // Face scale
+  ctx.strokeStyle = "#454545"; ctx.fillStyle = "#454545"; ctx.lineWidth = Math.max(1.5, 2 * s);
+  // Half-closed eyes (upper lid covers half)
+  for (const side of [-1, 1]){
+    const ex = b.x + side * 14 * s, ey = b.y - 2 * s;
+    ctx.beginPath(); ctx.arc(ex, ey, 4.5 * s, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(ex - 7 * s, ey - 3 * s); ctx.lineTo(ex + 7 * s, ey - 3 * s); ctx.stroke();
+  }
+  // Small mouth (flat, sleepy)
+  ctx.beginPath(); ctx.moveTo(b.x - 5 * s, b.y + 9 * s); ctx.lineTo(b.x + 5 * s, b.y + 9 * s); ctx.stroke();
+  // Nose
+  ctx.beginPath(); ctx.ellipse(b.x, b.y + 3 * s, 3.5 * s, 2.5 * s, 0, 0, Math.PI * 2); ctx.fill();
+}
+
+function draw(){
+  ctx.clearRect(0, 0, W, H);
+  // Game-over line
+  ctx.setLineDash([6, 6]); ctx.strokeStyle = "#e88"; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(0, OVER_LINE); ctx.lineTo(W, OVER_LINE); ctx.stroke();
+  ctx.setLineDash([]);
+  // Drop guide and preview
+  if (canDrop && !over){
+    const r = TIERS[current].r;
+    ctx.strokeStyle = "rgba(100,150,180,.4)";
+    ctx.beginPath(); ctx.moveTo(dropX, DROP_Y); ctx.lineTo(dropX, H); ctx.stroke();
+    drawSeal({ x: dropX, y: DROP_Y, r, tier: current });
+  }
+  for (const b of balls) drawSeal(b);
+  // Popups (bonus text): float up and fade out
+  const nowP = performance.now();
+  for (let i = popups.length - 1; i >= 0; i--){
+    const p = popups[i], age = nowP - p.born;
+    if (age > 1000){ popups.splice(i, 1); continue; }
+    ctx.globalAlpha = 1 - age / 1000;
+    ctx.fillStyle = "#d48806"; ctx.font = "bold 20px sans-serif"; ctx.textAlign = "center";
+    ctx.fillText(p.text, p.x, p.y - age * 0.05);
+    ctx.globalAlpha = 1;
+  }
+  // NEXT preview
+  ctx.fillStyle = "#454545"; ctx.font = "12px sans-serif"; ctx.textAlign = "left";
+  ctx.fillText("NEXT", 8, 20);
+  drawSeal({ x: 52, y: 16, r: Math.min(TIERS[next].r, 13), tier: next });
+}
+
+let last = performance.now();
+function loop(now){
+  const dt = now - last; last = now;
+  if (!over){ step(); checkOver(dt); }
+  draw();
+  raf = requestAnimationFrame(loop);
+}
+
+// ===== Controls: mouse / touch via Pointer Events =====
+function pointerX(e){
+  const rect = canvas.getBoundingClientRect();
+  return (e.clientX - rect.left) * (W / rect.width);
+}
+canvas.addEventListener("pointermove", e => { dropX = pointerX(e); });
+canvas.addEventListener("pointerdown", e => { dropX = pointerX(e); });
+canvas.addEventListener("pointerup",   e => { dropX = pointerX(e); drop(); });
+document.getElementById("retry").addEventListener("click", () => {
+  balls = []; score = 0; over = false; overTimer = 0; canDrop = true;
+  reviveUsed = false;
+  updateReviveButton();
+  current = randTier(); next = randTier(); updateScore();
+  document.getElementById("overlay").style.display = "none";
+});
+document.getElementById("revive").addEventListener("click", reviveFree);
+
+updateScore();
+updateReviveButton();
+raf = requestAnimationFrame(loop);
+</script>
+</body>
+</html>
